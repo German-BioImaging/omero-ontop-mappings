@@ -14,6 +14,110 @@ if [[ -d "$OUT" ]]; then
 fi
 mkdir -p "$OUT"
 
+# new configuration of visility filter, use public-data as default instead of child>=0, which is too broad. 
+
+choose_visibility_filter() {
+  local default_choice="$1" answer compact
+  echo ""
+  echo "Select which OMERO objects are included in the RDF mapping:"
+  echo "  public-data  = OMERO group named 'public-data' (default for new instances)"
+  echo "  system       = or another group name from 'omero group list'"
+  echo "  child=1      = groups containing OMERO user ID 1"
+  echo "  child>=0     = broad membership selection (may expose private data)"
+  echo "  Use child=NUMBER for a user ID"
+  read -r -p "Visibility filter [$default_choice]: " answer
+  answer="${answer:-$default_choice}"
+  compact=$(printf '%s' "$answer" | tr -d '[:space:]')
+
+  PUBLIC_GROUP=""
+  PUBLIC_FILTER_MODE=""
+  PUBLICCOND=""
+
+  if [[ "$compact" =~ ^child(\>\=|\<\=|\<\>|\!\=|\=|\>|\<)[0-9]+$ ]]; then
+    PUBLIC_FILTER_MODE="user"
+    PUBLICCOND="${compact#child}"
+    FILTER_DISPLAY="child$PUBLICCOND (user-membership filter)"
+  elif [[ "$compact" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] && [[ ! "$compact" =~ ^[0-9]+$ ]]; then
+    PUBLIC_FILTER_MODE="group"
+    PUBLIC_GROUP="$compact"
+    FILTER_DISPLAY="$PUBLIC_GROUP (group-name filter)"
+  else
+    echo "ERROR: Invalid or ambiguous filter '$answer'." >&2
+    echo "Use a group name (e.g. public-data or system), child=1, or child>=0." >&2
+    exit 1
+  fi
+
+  if [[ "$PUBLIC_FILTER_MODE" != "user" ]]; then
+    PUBLICCOND=">=0"  # Temporary: Cookiecutter must render the source template.
+  fi
+  if [[ "$PUBLIC_FILTER_MODE" == "user" && "$PUBLICCOND" == ">=0" ]]; then
+    echo "WARNING: child>=0 includes every group with a nonnegative user membership."
+    echo "         It does NOT enforce public permissions and may expose private metadata."
+  fi
+}
+
+# Use the freshly generated Cookiecutter, never edit source template.
+apply_visibility_filter() {
+  local src_obda="$1" src_env="$2"
+  "$PYTHON_BIN" - "$src_obda" "$src_env" "$PUBLIC_FILTER_MODE" \
+    "$PUBLIC_GROUP" "$PUBLICCOND" <<'PYTHON'
+import re
+import sys
+from pathlib import Path
+
+obda_path, env_path = map(Path, sys.argv[1:3])
+mode, group, cond = sys.argv[3:6]
+obda = obda_path.read_text(encoding="utf-8")
+
+if mode == "group":
+    pattern = re.compile(
+        r"\bgroup_id\s+in\s*\(\s*select\s+parent\s+as\s+group_id"
+        r"\s+from\s+groupexperimentermap\s+where\s+child\s*"
+        r"(?:>=|<=|<>|!=|=|>|<)\s*\d+\s*\)",
+        flags=re.IGNORECASE,
+    )
+    replacement = (
+        "group_id in (select id as group_id from experimentergroup "
+        f"where name = '{group}')"
+    )
+    obda, count = pattern.subn(replacement, obda)
+    if count == 0 or re.search(r"groupexperimentermap\s+where\s+child", obda, re.I):
+        raise SystemExit("ERROR: Membership patterns not found or not fully replaced")
+    print(f"Replaced {count} membership filters in freshly generated OBDA")
+else:
+    expected = f"where child{cond}"
+    count = obda.count(expected)
+    if count == 0:
+        raise SystemExit(f"ERROR: Generated OBDA does not include {expected!r}")
+    print(f"Rendered {count} conditions with {expected!r}")
+
+# Persist the actual visibility choice. Never insert an obsolete temporary
+# PUBLICCOND into the saved .env for group filtering.
+env = env_path.read_text(encoding="utf-8")
+# Remove legacy PUBLIC_GROUP_ID too when refreshing an older deployment.
+for key in ("PUBLIC_FILTER_MODE", "PUBLIC_GROUP", "PUBLIC_GROUP_ID"):
+    env = re.sub(rf"(?m)^{key}=.*\n?", "", env)
+if mode != "user":
+    env = re.sub(r'(?m)^PUBLICCOND=.*$', 'PUBLICCOND=""', env)
+env = env.rstrip() + (
+    f'\nPUBLIC_FILTER_MODE="{mode}"'
+    f'\nPUBLIC_GROUP="{group}"\n'
+)
+# Validate the generated settings prior to writing either file.
+if not re.search(r'(?m)^PUBLICCOND=', env):
+    raise SystemExit("ERROR: Generated deploy.env is missing PUBLICCOND")
+obda_path.write_text(obda, encoding="utf-8")
+env_path.write_text(env, encoding="utf-8")
+PYTHON
+}
+
+# Read a simple key="value" without executing the deployment's .env file.
+read_env_value() {
+  local filename="$1" setting="$2"
+  [[ -f "$filename" ]] || return 0
+  sed -n -E "s/^${setting}=\"([^\"]*)\"$/\1/p" "$filename" | head -n 1
+}
+
 ###############################################################################
 # Optional: update OBDA mapping in an existing deployment
 ###############################################################################
@@ -58,25 +162,48 @@ while true; do
 
       SITE=$(echo "$SITE_URI" | sed -e 's/[\/,#]$//')
 
-      PUBLICCOND=$(grep -Eo 'where child[[:space:]]*([=<>!]+)[[:space:]]*[0-9]+' "$DEST_OBDA" \
-        | head -n 1 \
-        | sed -E 's/.*child[[:space:]]*//; s/[[:space:]]//g')
-
-      if [[ -z "${PUBLICCOND:-}" ]]; then
-        echo " ERROR: Could not extract publiccond from $DEST_OBDA" >&2
-        echo "   Expected a SQL fragment like:" >&2
-        echo "   where child=2" >&2
-        echo "   or:" >&2
-        echo "   where child>=0" >&2
-        exit 1
-      fi
+      # Default to the saved filter, so pressing Enter preserves it.
+      # Old deployments without PUBLIC_FILTER_MODE retain their old child value.
+      DEST_ENV="${DEPLOY_DIR}/deploy.env"
+      SAVED_MODE=$(read_env_value "$DEST_ENV" PUBLIC_FILTER_MODE)
+      SAVED_GROUP=$(read_env_value "$DEST_ENV" PUBLIC_GROUP)
+      SAVED_COND=$(read_env_value "$DEST_ENV" PUBLICCOND)
+      case "$SAVED_MODE" in
+        group)
+          FILTER_DEFAULT="${SAVED_GROUP:-public-data}" ;;
+        group_id)
+          echo "ERROR: This deployment uses the retired group-id option." >&2
+          echo "       Select a group name with the previous script before updating." >&2
+          exit 1 ;;
+        user)
+          FILTER_DEFAULT="child${SAVED_COND}" ;;
+        *)
+          # Legacy config, or first update of an older OBDA deployment.
+          FILTER_DEFAULT=""
+          if [[ -n "$SAVED_COND" ]]; then
+            FILTER_DEFAULT="child${SAVED_COND}"
+          else
+            OLD_COND=$(grep -Eo 'where child[[:space:]]*([=<>!]+)[[:space:]]*[0-9]+' "$DEST_OBDA" \
+              | head -n 1 | sed -E 's/.*child[[:space:]]*//; s/[[:space:]]//g' || true)
+            if [[ -n "$OLD_COND" ]]; then
+              FILTER_DEFAULT="child${OLD_COND}"
+            fi
+          fi
+          if [[ -z "$FILTER_DEFAULT" ]]; then
+            echo "ERROR: Unable to determine previous visibility filter." >&2
+            echo "Specify PUBLIC_FILTER_MODE and related values in deploy.env." >&2
+            exit 1
+          fi
+          ;;
+      esac
+      choose_visibility_filter "$FILTER_DEFAULT"
 
       echo ""
       echo "The update will use these detected values:"
       echo "   deployment : $DEPLOY_DIR"
       echo "   prefix     : $PREFIX"
       echo "   site_uri   : $SITE_URI"
-      echo "   publiccond : $PUBLICCOND"
+      echo "   visibility : $FILTER_DISPLAY"
       echo ""
 
       while true; do
@@ -145,25 +272,37 @@ while true; do
       fi
 
       SRC_OBDA="$GEN_DIR/omero-ontop-mappings.obda"
+      SRC_ENV="$GEN_DIR/deploy.env"
 
-      if [[ ! -f "$SRC_OBDA" ]]; then
-        echo " ERROR: Generated OBDA file not found at $SRC_OBDA" >&2
+      if [[ ! -f "$SRC_OBDA" || ! -f "$SRC_ENV" ]]; then
+        echo "ERROR: Generated OBDA or deploy.env not found in $GEN_DIR" >&2
         exit 1
       fi
+      apply_visibility_filter "$SRC_OBDA" "$SRC_ENV"
+      echo "NOTE: Full mapping regenerated from latest template."    
 
       #########################################################################
       # Update OBDA mapping
       #########################################################################
 
-      BACKUP_OBDA="${DEST_OBDA}.backup.$(date +%Y%m%d-%H%M%S)"
+      BACKUP_STAMP=$(date +%Y%m%d-%H%M%S)
+      BACKUP_OBDA="${DEST_OBDA}.backup.${BACKUP_STAMP}"
       cp -v "$DEST_OBDA" "$BACKUP_OBDA"
       cp -v "$SRC_OBDA" "$DEST_OBDA"
 
+      # Keep the existing deployment record synchronized with the OBDA mapping.
+      DEST_ENV="${DEPLOY_DIR}/deploy.env"
+      if [[ -f "$DEST_ENV" ]]; then
+        cp -v "$DEST_ENV" "${DEST_ENV}.backup.${BACKUP_STAMP}"
+      fi
+      cp -v "$SRC_ENV" "$DEST_ENV"
+
       echo ""
-      echo " Existing deployment OBDA updated:"
+      echo " Existing deployment OBDA and deploy.env updated:"
       echo "   $DEST_OBDA"
+      echo "   $DEST_ENV"
       echo ""
-      echo "Backup created:"
+      echo "OBDA backup created:"
       echo "   $BACKUP_OBDA"
 
       #########################################################################
@@ -258,40 +397,9 @@ read -r -p "site_uri [https://example.org/]: " SITE_URI
 SITE_URI=${SITE_URI:-https://example.org/}
 SITE=$(echo "$SITE_URI" | sed -e 's/[\/,#]$//')
 echo ""
-echo "Setting public data mapping:"
-echo "  - YES  → Only data of the public user is mapped (enter that user's OMERO ID)."
-echo "  - NO   → Enter SQL Condition on user_id that must evaluate to true to map object (e.g. \"=2\" or \">=0\")."
-# Ask if only public data is mapped
-while true; do
-  read -r -p "Only public data will be mapped to RDF? [yes]/no: " PUBLIC_ONLY
-  PUBLIC_ONLY=${PUBLIC_ONLY:-yes}
-  PUBLIC_ONLY_LC=$(echo "$PUBLIC_ONLY" | tr '[:upper:]' '[:lower:]')
-
-  case "$PUBLIC_ONLY_LC" in
-    yes|y)
-      # Public-only mode: ask for OMERO ID of public user
-      while true; do
-        read -r -p "Enter ID of the public OMERO user. ID = " PUBLIC_USER_ID
-        if [[ "$PUBLIC_USER_ID" =~ ^[0-9]+$ ]]; then
-          PUBLICCOND="=$PUBLIC_USER_ID"
-          break
-        else
-          echo "❗ Please enter a valid integer OMERO user ID (e.g. 2)."
-        fi
-      done
-      break
-      ;;
-    no|n)
-      # Custom SQL condition
-      read -r -p "Enter SQL condition on user_id (e.g. \"=2\", \">=0\") [>=0]: " PUBLICCOND
-      PUBLICCOND=${PUBLICCOND:->=0}
-      break
-      ;;
-    *)
-      echo "Please answer 'yes' or 'no' (or press Enter for 'yes')."
-      ;;
-  esac
-done
+# For new deployments, favor a named group over broad membership.
+# User can explicitly select child=1 or child>=0 instead.
+choose_visibility_filter "public-data"
 
 ###############################################################################
 # QLever SPARQL endpoint questions (both asked here, before Cookiecutter)
@@ -412,8 +520,10 @@ if [[ ! -f "$SRC_ENV" ]]; then
   exit 1
 fi
 
-# 4) Load PREFIX, SITE_URI, PUBLICCOND from deploy.env
+# Apply the requested visibility filter to the freshly generated new deployment.
+apply_visibility_filter "$SRC_OBDA" "$SRC_ENV"
 
+# 4) Load generated deployment settings.
 . "$SRC_ENV"
 
 if [[ -z "$PREFIX" ]]; then
@@ -502,7 +612,7 @@ echo "   db_host   : $db_host_final"
 echo "   jdbc.url  : $jdbc_url"
 echo "   prefix    : $PREFIX"
 echo "   site_uri  : $SITE_URI"
-echo "   publiccond: $PUBLICCOND"
+echo "   visibility: $FILTER_DISPLAY"
 if [[ "$CREATE_QLEVER_ENDPOINT" == "yes" ]]; then
   if [[ "$INSTALL_QLEVER" == "yes" ]]; then
     echo "   qlever    : directory '$PREFIX/qlever' created, '${PYTHON_BIN} -m pip install qlever' attempted"
