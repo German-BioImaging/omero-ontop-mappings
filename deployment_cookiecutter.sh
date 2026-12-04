@@ -21,6 +21,7 @@ choose_visibility_filter() {
   echo ""
   echo "Select which OMERO objects are included in the RDF mapping:"
   echo "  public-data  = OMERO group named 'public-data' (default for new instances)"
+  echo "  Demo,room_training = multiple group names are possible (use comma to separate)"
   echo "  system       = or another group name from 'omero group list'"
   echo "  child=1      = groups containing OMERO user ID 1"
   echo "  child>=0     = broad membership selection (may expose private data)"
@@ -37,13 +38,14 @@ choose_visibility_filter() {
     PUBLIC_FILTER_MODE="user"
     PUBLICCOND="${compact#child}"
     FILTER_DISPLAY="child$PUBLICCOND (user-membership filter)"
-  elif [[ "$compact" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] && [[ ! "$compact" =~ ^[0-9]+$ ]]; then
+  elif [[ "$compact" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*(,[a-zA-Z0-9][a-zA-Z0-9_.-]*)*$ ]] \
+       && [[ ! "$compact" =~ (^|,)[0-9]+(,|$) ]]; then
     PUBLIC_FILTER_MODE="group"
     PUBLIC_GROUP="$compact"
     FILTER_DISPLAY="$PUBLIC_GROUP (group-name filter)"
   else
     echo "ERROR: Invalid or ambiguous filter '$answer'." >&2
-    echo "Use a group name (e.g. public-data or system), child=1, or child>=0." >&2
+    echo "Use group names (e.g. public-data or Demo,room_training), child=1, or child>=0." >&2
     exit 1
   fi
 
@@ -76,9 +78,13 @@ if mode == "group":
         r"(?:>=|<=|<>|!=|=|>|<)\s*\d+\s*\)",
         flags=re.IGNORECASE,
     )
+    # Preserve the single-group SQL; use IN for comma-separated groups.
+    names = group.split(",")
+    group_filter = (f"name = '{names[0]}'" if len(names) == 1
+                    else "name in (" + ", ".join(f"'{name}'" for name in names) + ")")
     replacement = (
         "group_id in (select id as group_id from experimentergroup "
-        f"where name = '{group}')"
+        f"where {group_filter})"
     )
     obda, count = pattern.subn(replacement, obda)
     if count == 0 or re.search(r"groupexperimentermap\s+where\s+child", obda, re.I):
